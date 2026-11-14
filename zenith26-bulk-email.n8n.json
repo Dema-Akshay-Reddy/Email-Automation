@@ -1,0 +1,1289 @@
+{
+  "name": "ZENITH'26 - Bulk Personalized Email (approved, resumable)",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "ZENITH ’26 - Bulk Email Campaign",
+        "formDescription": "Upload the ZENITH'25 participant sheet (first row: Name, Email). A single test email is sent to the address you enter, then you approve the campaign in a second form. Dry run = true means nothing is sent to the participants.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Recipient Excel file",
+              "fieldType": "file",
+              "requiredField": true,
+              "acceptFileTypes": ".xlsx",
+              "multipleFiles": false
+            },
+            {
+              "fieldLabel": "Test email address",
+              "fieldType": "email",
+              "requiredField": true,
+              "placeholder": "you@your-organisation.edu"
+            },
+            {
+              "fieldLabel": "Dry run (no bulk sending)",
+              "fieldType": "dropdown",
+              "requiredField": true,
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "true"
+                  },
+                  {
+                    "option": "false"
+                  }
+                ]
+              }
+            },
+            {
+              "fieldLabel": "Optional HTML template override",
+              "fieldType": "file",
+              "requiredField": false,
+              "acceptFileTypes": ".html,.htm",
+              "multipleFiles": false
+            }
+          ]
+        },
+        "options": {
+          "path": "zenith26-bulk-email"
+        }
+      },
+      "id": "6b2a8c00-7649-5e38-8215-470a15b9c0db",
+      "name": "Upload & Run (Form)",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "ea46f24e-ea7b-5f0e-bfd5-e55f63207c5b"
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// ============================================================================\n// ZENITH'26 bulk email - central configuration\n// Set fromEmail once (and dataDir if needed), then save the workflow.\n// ============================================================================\nconst CONFIG = {\n  // REQUIRED: your organization's official sending address. It must be an address\n  // the SMTP / Microsoft 365 / Google Workspace account attached to the two email\n  // nodes is allowed to send as.\n  fromEmail: '',\n\n  subject: 'You Took on ZENITH\\u201925. Ready for What\\u2019s Next?',\n\n  batchSize: 1,          // recipients handed to the loop per pass - keep 1 for one email at a time\n  delaySeconds: 3,       // pause between two emails\n  cooldownSeconds: 300,  // extra pause after the provider answers with a rate limit\n  maxRetries: 2,         // attempts per recipient across runs before it stays Failed\n  maxPerHour: 0,         // 0 = no cap. Set to your provider's hourly sending limit.\n  maxPerDay: 0,          // 0 = no cap. Set to your provider's daily sending limit.\n\n  // Folder that holds the persistent sending log + the Excel report.\n  // It must already exist. Windows example below; on Linux/macOS use e.g.\n  // '/home/node/zenith26-email' (n8n Cloud only allows paths under /home/node).\n  dataDir: 'C:\\\\zenith26-email',\n\n  // 0 = render the personalised HTML for every recipient in dry-run\n  // (complete but heavy for 900 rows; set e.g. 25 to keep executions light).\n  previewHtmlLimit: 0,\n};\n\nconst form = $input.first().json || {};\n\n// Form answers are matched on their label, so a re-labelled field still works.\nconst readField = (needle) => {\n  const want = String(needle).toLowerCase();\n  for (const key of Object.keys(form)) {\n    if (key.toLowerCase().replace(/[^a-z]/g, '').includes(want)) return form[key];\n  }\n  return undefined;\n};\n\nconst dryRaw = readField('dry');\nconst dryRun = String(dryRaw === undefined || dryRaw === null ? 'true' : dryRaw).toLowerCase() !== 'false';\nconst testEmail = String(readField('test') || '').trim();\n\nconst fromEmail = String(CONFIG.fromEmail || '').trim();\nif (!/^[^\\s@]+@[^\\s@]+\\.[A-Za-z]{2,}$/.test(fromEmail)) {\n  throw new Error('Campaign Settings: fromEmail is empty or not a valid address. Open the \"Campaign Settings\" node, set fromEmail to the organization\\'s official sending address, save, and run again. Nothing was sent.');\n}\n\nconst joinPath = (dir, file) => {\n  const d = String(dir || '.');\n  return /[\\\\/]$/.test(d) ? d + file : d + (d.includes('\\\\') ? '\\\\' : '/') + file;\n};\n\nreturn [{\n  json: {\n    ...CONFIG,\n    fromEmail,\n    dryRun,\n    testEmail,\n    hasTestEmail: testEmail.length > 0,\n    logFile: joinPath(CONFIG.dataDir, 'zenith26-sending-log.json'),\n    reportFile: joinPath(CONFIG.dataDir, 'zenith26-sending-log.xlsx'),\n    summaryFile: joinPath(CONFIG.dataDir, 'zenith26-final-report.json'),\n    runStartedAt: new Date().toISOString(),\n  },\n}];\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "f334096f-b90c-5749-be8f-3d7d458ddc5b",
+      "name": "Campaign Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// The upload form puts each file under a binary key derived from its field label.\n// Find the spreadsheet (and an optional HTML override), then expose the sheet as \"data\".\nconst item = $input.first();\nconst binary = item.binary || {};\nconst keys = Object.keys(binary);\n\nconst byExtension = (extensions) => keys.find((k) => {\n  const name = String((binary[k] && binary[k].fileName) || '').toLowerCase();\n  return extensions.some((ext) => name.endsWith(ext));\n});\n\nconst sheetKey = byExtension(['.xlsx']);\nif (!sheetKey) {\n  throw new Error('No .xlsx file arrived with the form. Upload the participants sheet in the \"Recipient Excel file\" field. The first row must contain the headers Name and Email. Nothing was sent.');\n}\n\nconst htmlKey = byExtension(['.html', '.htm']);\nlet templateHtml = '';\nif (htmlKey) {\n  const buffer = await this.helpers.getBinaryDataBuffer(0, htmlKey);\n  templateHtml = buffer.toString('utf8');\n}\n\nreturn [{\n  json: {\n    sourceFileName: (binary[sheetKey] && binary[sheetKey].fileName) || 'recipients.xlsx',\n    templateOverrideProvided: Boolean(htmlKey),\n    templateHtml,\n  },\n  binary: { data: binary[sheetKey] },\n}];\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "4728d320-ce3e-5149-bad5-bc6388e7873e",
+      "name": "Normalize Upload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Loads the ZENITH'26 HTML email. An HTML file uploaded with the form wins;\n// otherwise the copy embedded below (identical to ZENITH26_Email_Template.html) is used.\n// The email body is never rewritten here - only the greeting is personalised later.\nconst EMBEDDED_TEMPLATE = \"<!doctype html>\\n<html lang=\\\"en\\\">\\n<head>\\n  <meta charset=\\\"utf-8\\\">\\n  <meta name=\\\"viewport\\\" content=\\\"width=device-width,initial-scale=1\\\">\\n  <meta name=\\\"x-apple-disable-message-reformatting\\\">\\n  <meta http-equiv=\\\"x-ua-compatible\\\" content=\\\"ie=edge\\\">\\n  <title>You Took on ZENITH’25. Ready for What’s Next?</title>\\n  <!-- Email clients may fall back to Arial if web fonts are blocked. -->\\n  <link href=\\\"https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Permanent+Marker&display=swap\\\" rel=\\\"stylesheet\\\">\\n  <style>\\n    html, body { margin:0 !important; padding:0 !important; width:100% !important; background:#08080a; }\\n    table { border-collapse:collapse !important; }\\n    img { border:0; outline:none; text-decoration:none; -ms-interpolation-mode:bicubic; }\\n    a { text-decoration:none; }\\n    @media screen and (min-width:641px) {\\n      .date-cell { padding:20px 10px 22px !important; }\\n      .dl { font-size:10px !important; letter-spacing:1.5px !important; }\\n      .dv { font-size:17px !important; }\\n      .ds { font-size:13px !important; }\\n    }\\n    @media screen and (max-width:640px) {\\n      .outer-pad { padding:0 !important; }\\n      .email-shell { width:100% !important; max-width:100% !important; }\\n      .hi-title { font-size:22px !important; }\\n      .corner-art { width:60px !important; padding-left:8px !important; }\\n      .corner-img { width:52px !important; height:auto !important; }\\n      .cta-link { display:block !important; padding:15px 10px !important; font-size:13px !important; letter-spacing:.2px !important; white-space:nowrap !important; }\\n    }\\n  </style>\\n</head>\\n<body style=\\\"margin:0;padding:0;background-color:#08080a;color:#f4f2f6;font-family:'Plus Jakarta Sans',Arial,Helvetica,sans-serif;\\\">\\n  <div style=\\\"display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;\\\">\\n    ZENITH’25 was just the beginning. Join us again for ZENITH’26, December 17–19, 2026.\\n  </div>\\n\\n  <table role=\\\"presentation\\\" width=\\\"100%\\\" cellpadding=\\\"0\\\" cellspacing=\\\"0\\\" border=\\\"0\\\" bgcolor=\\\"#08080a\\\" style=\\\"width:100%;background:#08080a;\\\">\\n    <tr>\\n      <td align=\\\"center\\\" class=\\\"outer-pad\\\" style=\\\"padding:26px 0 34px;\\\">\\n        <table role=\\\"presentation\\\" width=\\\"100%\\\" cellpadding=\\\"0\\\" cellspacing=\\\"0\\\" border=\\\"0\\\" class=\\\"email-shell\\\" style=\\\"width:100%;max-width:640px;background-color:#08080a;background-image:url('https://www.zenith2k26.tech/assets/email/email-shell-texture.jpg');background-repeat:repeat;\\\">\\n\\n\\n          <!-- Full original pink hero asset + original institutional logos, composed at source aspect ratio -->\\n          <tr>\\n            <td align=\\\"center\\\" bgcolor=\\\"#08080a\\\" style=\\\"padding:0;background-color:#08080a;line-height:0;font-size:0;\\\">\\n              <img src=\\\"https://www.zenith2k26.tech/assets/email/email-hero-logos.png\\\" width=\\\"640\\\" alt=\\\"MLR Institute of Technology, SCOPE Club and AWS Student Builder Group\\\" style=\\\"display:block;width:100%;max-width:640px;height:auto;border:0;outline:none;text-decoration:none;\\\">\\n            </td>\\n          </tr>\\n\\n          <!-- Original ZENITH identity and hero composition -->\\n          <tr>\\n            <td align=\\\"center\\\" style=\\\"padding:22px 36px 12px;background-color:#08080a;\\\">\\n              <img src=\\\"https://www.zenith2k26.tech/assets/email/email-identity.png\\\" width=\\\"540\\\" alt=\\\"ZENITH — The Year of 2K26\\\" style=\\\"display:block;width:100%;max-width:540px;height:auto;margin:0 auto;\\\">\\n              <div style=\\\"font-family:'Plus Jakarta Sans',Arial,sans-serif;font-size:22px;line-height:1.35;font-weight:800;letter-spacing:7px;text-transform:uppercase;color:#ece9e2;margin-top:4px;\\\">THE AI VOYAGE</div>\\n              <div style=\\\"font-family:'JetBrains Mono','Courier New',monospace;font-size:11px;line-height:1.7;letter-spacing:3px;color:#a29faf;margin-top:13px;\\\">[&nbsp; NATIONAL-LEVEL HACKATHON&nbsp; ]</div>\\n            </td>\\n          </tr>\\n\\n          <!-- Event information panel in the original purple outline language -->\\n          <tr>\\n            <td class=\\\"main-pad\\\" style=\\\"padding:18px 6.5% 0;\\\">\\n              <table role=\\\"presentation\\\" width=\\\"100%\\\" cellpadding=\\\"0\\\" cellspacing=\\\"0\\\" border=\\\"0\\\" background=\\\"https://www.zenith2k26.tech/assets/email/email-panel-texture.jpg\\\" style=\\\"table-layout:fixed;border:1px solid #6b2dea;border-top:1px solid #8b6cff;border-bottom:1px solid #8b6cff;background-color:#101013;background-image:url('https://www.zenith2k26.tech/assets/email/email-panel-texture.jpg');background-size:cover;background-position:center;\\\">\\n                <tr>\\n                  <td align=\\\"center\\\" valign=\\\"top\\\" width=\\\"33%\\\" class=\\\"date-cell\\\" style=\\\"width:33.33%;padding:18px 4px 20px;border-right:1px solid #6861cc;\\\">\\n                    <div class=\\\"dl\\\" style=\\\"font-family:'JetBrains Mono','Courier New',monospace;font-size:9px;line-height:1.5;letter-spacing:.3px;color:#a99bff;\\\">THE DATES</div>\\n                    <div class=\\\"dv\\\" style=\\\"font-family:'Plus Jakarta Sans',Arial,sans-serif;font-weight:800;font-size:13px;line-height:1.4;color:#f4f2f6;margin-top:5px;\\\">17, 18 &amp; 19</div>\\n                    <div class=\\\"ds\\\" style=\\\"font-family:'Plus Jakarta Sans',Arial,sans-serif;font-size:11px;line-height:1.5;color:#c9c6d0;\\\">DECEMBER 2026</div>\\n                  </td>\\n                  <td align=\\\"center\\\" valign=\\\"top\\\" width=\\\"33%\\\" class=\\\"date-cell\\\" style=\\\"width:33.33%;padding:18px 4px 20px;border-right:1px solid #6861cc;\\\">\\n                    <div class=\\\"dl\\\" style=\\\"font-family:'JetBrains Mono','Courier New',monospace;font-size:9px;line-height:1.5;letter-spacing:.3px;color:#a99bff;\\\">THE VENUE</div>\\n                    <div class=\\\"dv\\\" style=\\\"font-family:'Plus Jakarta Sans',Arial,sans-serif;font-weight:800;font-size:13px;line-height:1.4;color:#f4f2f6;margin-top:5px;\\\">MLR Institute<br class=\\\"venue-br\\\"> of Technology</div>\\n                    <div class=\\\"ds\\\" style=\\\"font-family:'Plus Jakarta Sans',Arial,sans-serif;font-size:11px;line-height:1.5;color:#c9c6d0;\\\">Hyderabad</div>\\n                  </td>\\n                  <td align=\\\"center\\\" valign=\\\"top\\\" width=\\\"34%\\\" class=\\\"date-cell date-cell-last\\\" style=\\\"width:33.34%;padding:18px 4px 20px;\\\">\\n                    <div class=\\\"dl\\\" style=\\\"font-family:'JetBrains Mono','Courier New',monospace;font-size:9px;line-height:1.5;letter-spacing:.3px;color:#a99bff;\\\">THE PRIZE POOL</div>\\n                    <div class=\\\"dv\\\" style=\\\"font-family:'Plus Jakarta Sans',Arial,sans-serif;font-weight:800;font-size:13px;line-height:1.4;color:#f4f2f6;margin-top:5px;\\\">&#8377;2.5 Lakh</div>\\n                    <div class=\\\"ds\\\" style=\\\"font-family:'Plus Jakarta Sans',Arial,sans-serif;font-size:11px;line-height:1.5;color:#c9c6d0;\\\">&#8377;2,50,000</div>\\n                  </td>\\n                </tr>\\n              </table>\\n            </td>\\n          </tr>\\n\\n          <!-- Message block with original side shapes and knot illustration -->\\n          <tr>\\n            <td style=\\\"padding:26px 0 0;background-color:#08080a;\\\">\\n              <table role=\\\"presentation\\\" width=\\\"100%\\\" cellpadding=\\\"0\\\" cellspacing=\\\"0\\\" border=\\\"0\\\">\\n                <tr>\\n                  <td class=\\\"decor-side\\\" width=\\\"9%\\\" valign=\\\"middle\\\" align=\\\"left\\\" style=\\\"width:9%;\\\">\\n                    <img src=\\\"https://www.zenith2k26.tech/assets/email/email-side-left.png\\\" width=\\\"62\\\" alt=\\\"\\\" aria-hidden=\\\"true\\\" style=\\\"display:block;width:100%;max-width:62px;height:auto;max-height:410px;\\\">\\n                  </td>\\n                  <td class=\\\"main-pad\\\" valign=\\\"top\\\" style=\\\"padding:15px 3.5% 24px;\\\">\\n                    <table role=\\\"presentation\\\" width=\\\"100%\\\" cellpadding=\\\"0\\\" cellspacing=\\\"0\\\" border=\\\"0\\\">\\n                      <tr>\\n                        <td valign=\\\"top\\\">\\n                          <div class=\\\"hi-title\\\" style=\\\"font-family:'Permanent Marker','Trebuchet MS',cursive;font-size:25px;line-height:1.35;color:#ece9e2;\\\">Hi Participant,</div>\\n                          <div style=\\\"width:112px;height:4px;background-color:#20e399;margin:8px 0 22px;\\\"></div>\\n                        </td>\\n                        <td class=\\\"corner-art\\\" width=\\\"88\\\" align=\\\"right\\\" valign=\\\"top\\\" style=\\\"width:88px;padding-left:8px;\\\">\\n                          <img src=\\\"https://www.zenith2k26.tech/assets/email/email-corner.png\\\" class=\\\"corner-img\\\" width=\\\"76\\\" alt=\\\"\\\" aria-hidden=\\\"true\\\" style=\\\"display:block;width:76px;height:auto;opacity:.85;\\\">\\n                        </td>\\n                      </tr>\\n                    </table>\\n\\n                    <div class=\\\"body-copy\\\" style=\\\"font-family:'Plus Jakarta Sans',Arial,Helvetica,sans-serif;font-size:15px;line-height:1.82;color:#c9c6d0;\\\">\\n                      <p style=\\\"margin:0 0 15px;\\\">Remember the excitement, challenges, and memories of <strong style=\\\"color:#f4f2f6;\\\">ZENITH’25</strong>?</p>\\n                      <p style=\\\"margin:0 0 15px;\\\">We're back with <strong style=\\\"color:#f4f2f6;\\\">ZENITH’26</strong>, and this time, we're raising the bar!</p>\\n                      <p style=\\\"margin:0 0 15px;\\\">Get ready for three days of innovation, teamwork, and real-world challenges that will push you to think differently and build solutions that matter.</p>\\n                      <p style=\\\"margin:0 0 15px;\\\">New problem statements, fresh ideas, and exciting opportunities await. You've been part of our journey once, and we'd love to have you back for another unforgettable experience.</p>\\n                      <p style=\\\"margin:0;\\\">Ready to take on the challenge again?</p>\\n                    </div>\\n                  </td>\\n                  <td class=\\\"decor-side\\\" width=\\\"12%\\\" valign=\\\"middle\\\" align=\\\"right\\\" style=\\\"width:12%;\\\">\\n                    <img src=\\\"https://www.zenith2k26.tech/assets/email/email-side-right.png\\\" width=\\\"75\\\" alt=\\\"\\\" aria-hidden=\\\"true\\\" style=\\\"display:block;width:100%;max-width:75px;height:auto;max-height:410px;margin-left:auto;\\\">\\n                  </td>\\n                </tr>\\n              </table>\\n            </td>\\n          </tr>\\n\\n\\n          <!-- Tagline and CTA -->\\n          <tr>\\n            <td class=\\\"main-pad\\\" align=\\\"center\\\" style=\\\"padding:26px 6.5% 30px;\\\">\\n              <div style=\\\"font-family:'JetBrains Mono','Courier New',monospace;font-size:12px;line-height:1.8;letter-spacing:1.7px;color:#ece9e2;text-transform:uppercase;\\\">Three days. New challenges. Bigger possibilities.</div>\\n              <div style=\\\"font-family:'Plus Jakarta Sans',Arial,sans-serif;font-size:20px;line-height:1.4;font-weight:800;color:#20e399;margin:8px 0 21px;\\\">The challenge is back. Are you?</div>\\n              <table role=\\\"presentation\\\" cellpadding=\\\"0\\\" cellspacing=\\\"0\\\" border=\\\"0\\\">\\n                <tr>\\n                  <td align=\\\"center\\\" bgcolor=\\\"#f86628\\\" style=\\\"background:#f86628;\\\">\\n                    <a class=\\\"cta-link\\\" href=\\\"https://www.zenith2k26.tech/\\\" target=\\\"_blank\\\" style=\\\"display:inline-block;padding:16px 28px;font-family:'Plus Jakarta Sans',Arial,sans-serif;font-size:14px;line-height:1.3;font-weight:800;letter-spacing:.5px;color:#08080a;text-transform:uppercase;\\\">REGISTER FOR ZENITH’26&nbsp;&nbsp;→</a>\\n                  </td>\\n                </tr>\\n              </table>\\n              <div style=\\\"font-family:'JetBrains Mono','Courier New',monospace;font-size:10px;line-height:1.7;color:#a29faf;margin-top:12px;\\\">REGISTRATION LINK: <a href=\\\"https://www.zenith2k26.tech/\\\" target=\\\"_blank\\\" style=\\\"color:#20e399;text-decoration:underline;\\\">ZENITH2K26.TECH</a></div>\\n            </td>\\n          </tr>\\n\\n\\n          <!-- Dedicated footer spacer keeps the footer wordmark separate from the textured CTA area -->\\n          <tr>\\n            <td height=\\\"42\\\" bgcolor=\\\"#08080a\\\" style=\\\"height:42px;line-height:42px;font-size:1px;background:#08080a;\\\">&nbsp;</td>\\n          </tr>\\n\\n          <!-- Footer logo is rendered at its natural wide aspect ratio in its own table row -->\\n          <tr>\\n            <td align=\\\"center\\\" bgcolor=\\\"#08080a\\\" style=\\\"padding:30px 28px 34px;background-color:#08080a;\\\">\\n              <table role=\\\"presentation\\\" width=\\\"100%\\\" cellpadding=\\\"0\\\" cellspacing=\\\"0\\\" border=\\\"0\\\">\\n                <tr>\\n                  <td align=\\\"center\\\" style=\\\"padding:0 0 18px;line-height:0;font-size:0;\\\">\\n                    <img src=\\\"https://www.zenith2k26.tech/assets/email/email-footer-wordmark.png\\\" width=\\\"320\\\" height=\\\"72\\\" alt=\\\"ZENITH\\\" style=\\\"display:block;width:320px;max-width:100%;height:auto;border:0;outline:none;text-decoration:none;\\\">\\n                  </td>\\n                </tr>\\n                <tr>\\n                  <td align=\\\"center\\\" style=\\\"padding:0 0 18px;font-family:'JetBrains Mono','Courier New',monospace;font-size:11px;line-height:1.8;letter-spacing:1.8px;color:#a29faf;\\\">\\n                    BUILD&nbsp;&nbsp;/&nbsp;&nbsp;INNOVATE&nbsp;&nbsp;/&nbsp;&nbsp;COMPETE\\n                  </td>\\n                </tr>\\n                <tr>\\n                  <td height=\\\"1\\\" bgcolor=\\\"#34313b\\\" style=\\\"height:1px;line-height:1px;font-size:1px;background:#34313b;\\\">&nbsp;</td>\\n                </tr>\\n                <tr>\\n                  <td align=\\\"center\\\" style=\\\"padding:18px 0 0;font-family:'Plus Jakarta Sans',Arial,sans-serif;font-size:13px;line-height:1.75;color:#c9c6d0;\\\">\\n                    Regards,<br><strong style=\\\"color:#f4f2f6;\\\">Team SCOPE</strong><br>MLR Institute of Technology, Hyderabad\\n                  </td>\\n                </tr>\\n                <tr>\\n                  <td align=\\\"center\\\" style=\\\"padding:18px 0 0;font-family:'JetBrains Mono','Courier New',monospace;font-size:9px;line-height:1.8;letter-spacing:1px;color:#777481;\\\">\\n                    ZENITH’26&nbsp;&nbsp;·&nbsp;&nbsp;THE AI VOYAGE\\n                  </td>\\n                </tr>\\n              </table>\\n            </td>\\n          </tr>\\n\\n        </table>\\n      </td>\\n    </tr>\\n  </table>\\n</body>\\n</html>\\n\";\n\nconst items = $input.all();\nconst uploaded = String((($('Normalize Upload').first().json || {}).templateHtml) || '').trim();\nconst html = uploaded || EMBEDDED_TEMPLATE;\nconst source = uploaded ? 'uploaded with the form' : 'embedded in this workflow (ZENITH26_Email_Template.html)';\n\nif (html.length < 2000) {\n  throw new Error('The HTML email body is only ' + html.length + ' characters long, so it looks empty or truncated. Sending stopped before anything was sent.');\n}\nif (!/<html[\\s>]/i.test(html) || !/<\\/html>/i.test(html)) {\n  throw new Error('The HTML email body is not a complete HTML document (missing <html> or </html>). Sending stopped before anything was sent.');\n}\n\nconst hasPlaceholder = html.includes('{{name}}');\nconst hasGreeting = html.includes('Hi Participant,');\nif (!hasPlaceholder && !hasGreeting) {\n  throw new Error('No personalisation point was found in the HTML: neither {{name}} nor the original greeting \"Hi Participant,\" is present, so names cannot be inserted. Sending stopped before anything was sent.');\n}\n\nconst warnings = [];\nconst required = [\n  'https://www.zenith2k26.tech/',\n  'email-hero-logos.png',\n  'email-identity.png',\n  'email-footer-wordmark.png',\n];\nfor (const needle of required) {\n  if (!html.includes(needle)) warnings.push('Template no longer references: ' + needle);\n}\n\nreturn items.map((inputItem) => ({\n  json: {\n    ...inputItem.json,\n    html,\n    templateSource: source,\n    templateMode: hasPlaceholder ? 'placeholder' : 'greeting',\n    templateWarnings: warnings,\n  },\n  binary: inputItem.binary,\n}));\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "22a31e95-1dec-5b19-95cf-38a71c1ce829",
+      "name": "Load Email Template",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "xlsx",
+        "binaryPropertyName": "data",
+        "options": {}
+      },
+      "id": "0fe316c1-fb44-50e2-b304-fc101c39f482",
+      "name": "Extract Spreadsheet",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Reads every spreadsheet row, validates Name + Email, removes duplicate addresses\n// (case-insensitive) and keeps the original names.\nconst rows = $input.all();\nconst totalRecords = rows.length;\n\nconst squash = (value) => String(value === undefined || value === null ? '' : value).replace(/\\s+/g, ' ').trim();\nconst keyOf = (key) => String(key).toLowerCase().replace(/[^a-z]/g, '');\n\nconst NAME_KEYS = ['name', 'fullname', 'participantname', 'studentname', 'displayname'];\nconst EMAIL_KEYS = ['email', 'emailaddress', 'emailid', 'mail', 'mailid'];\n\nconst pick = (data, candidates) => {\n  for (const wanted of candidates) {\n    for (const key of Object.keys(data)) {\n      if (keyOf(key) === wanted) return data[key];\n    }\n  }\n  for (const wanted of candidates) {\n    for (const key of Object.keys(data)) {\n      if (keyOf(key).includes(wanted)) return data[key];\n    }\n  }\n  return undefined;\n};\n\nconst EMAIL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;\n\nconst seen = new Set();\nconst recipients = [];\nconst invalid = [];\nconst duplicates = [];\nlet emptyRows = 0;\n\nrows.forEach((row, index) => {\n  const data = row.json || {};\n  const excelRow = index + 2;\n  const name = squash(pick(data, NAME_KEYS));\n  const email = squash(pick(data, EMAIL_KEYS)).replace(/[<>\\s]/g, '');\n\n  if (!name && !email) {\n    emptyRows += 1;\n    return;\n  }\n  if (!name) {\n    invalid.push({ excelRow, name: '(missing)', email, reason: 'Missing name' });\n    return;\n  }\n  if (!email) {\n    invalid.push({ excelRow, name, email: '(missing)', reason: 'Missing email address' });\n    return;\n  }\n  if (!EMAIL_RE.test(email)) {\n    invalid.push({ excelRow, name, email, reason: 'Invalid email address' });\n    return;\n  }\n\n  const emailKey = email.toLowerCase();\n  if (seen.has(emailKey)) {\n    duplicates.push({ excelRow, name, email, reason: 'Duplicate email address (already queued)' });\n    return;\n  }\n  seen.add(emailKey);\n  recipients.push({ kind: 'recipient', name, email, emailKey, excelRow });\n});\n\nif (recipients.length === 0) {\n  throw new Error('No valid recipients found. ' + totalRecords + ' row(s) read, ' + invalid.length + ' invalid, ' + duplicates.length + ' duplicate(s). Check that the sheet has Name and Email columns. Nothing was sent.');\n}\n\nconst stats = {\n  kind: 'stats',\n  totalRecords,\n  emptyRows,\n  validRecipients: recipients.length,\n  invalidSkipped: invalid.length,\n  duplicateSkipped: duplicates.length,\n  invalidDetails: invalid.slice(0, 300),\n  duplicateDetails: duplicates.slice(0, 300),\n};\n\n// First item is the campaign statistics, the rest are the recipients.\nreturn [[{ json: stats }, ...recipients.map((recipient) => ({ json: recipient }))]];\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "17c48ad8-5c51-593a-aeff-411e7d9f0a9e",
+      "name": "Validate & Deduplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "maxItems": 1,
+        "keep": "firstItems",
+        "options": {}
+      },
+      "id": "d3c0855d-c235-571e-a5b8-f8601cfb4e34",
+      "name": "Take Campaign Stats",
+      "type": "n8n-nodes-base.limit",
+      "typeVersion": 1,
+      "position": [
+        1320,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "={{ $('Campaign Settings').first().json.logFile }}",
+        "options": {}
+      },
+      "id": "3185a6d2-0e2b-573d-96c5-35fe505b1b5c",
+      "name": "Log: Read Existing",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        1540,
+        660
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst config = $('Campaign Settings').first().json;\nconst stats = $('Take Campaign Stats').first().json;\nconst recipients = $('Validate & Deduplicate').all().map((i) => i.json).filter((j) => j && j.kind === 'recipient');\nconst upload = $('Normalize Upload').first().json || {};\nconst templateInfo = $('Load Email Template').first().json || {};\n\n// Read the existing log so a previous (interrupted) run is never lost.\nlet raw = '';\ntry {\n  const buffer = await this.helpers.getBinaryDataBuffer(0, 'data');\n  raw = buffer ? buffer.toString('utf8') : '';\n} catch (error) {\n  raw = '';\n}\n\nlet log = { campaign: {}, rows: [] };\nif (raw.trim()) {\n  try {\n    log = JSON.parse(raw);\n  } catch (error) {\n    throw new Error('The sending log at ' + config.logFile + ' is not valid JSON. Move that file aside (a new one will be created) or repair it, then run again. Nothing was sent.');\n  }\n}\nif (!Array.isArray(log.rows)) log.rows = [];\n\nconst byKey = new Map();\nlog.rows.forEach((row) => byKey.set(String(row.emailKey || row.email || '').toLowerCase(), row));\n\nlet added = 0;\nfor (const recipient of recipients) {\n  const existing = byKey.get(recipient.emailKey);\n  if (existing) {\n    if (!existing.name) existing.name = recipient.name;\n    continue;\n  }\n  const fresh = {\n    name: recipient.name,\n    email: recipient.email,\n    emailKey: recipient.emailKey,\n    status: 'Pending',\n    timestamp: '',\n    messageId: '',\n    errorMessage: '',\n    attempts: 0,\n    retryable: true,\n  };\n  log.rows.push(fresh);\n  byKey.set(recipient.emailKey, fresh);\n  added += 1;\n}\n\nlog.campaign = {\n  ...(log.campaign || {}),\n  event: 'ZENITH\\u201926 - The AI Voyage',\n  sender: config.fromEmail,\n  subject: config.subject,\n  sourceFileName: upload.sourceFileName || '',\n  templateUrl: templateInfo.templateSource || '',\n  templateWarnings: templateInfo.templateWarnings || [],\n  startedAt: (log.campaign && log.campaign.startedAt) || config.runStartedAt,\n  lastRunAt: config.runStartedAt,\n  totalRecords: stats.totalRecords,\n  emptyRows: stats.emptyRows,\n  validRecipients: stats.validRecipients,\n  invalidSkipped: stats.invalidSkipped,\n  duplicateSkipped: stats.duplicateSkipped,\n  invalidDetails: stats.invalidDetails,\n  duplicateDetails: stats.duplicateDetails,\n  logFile: config.logFile,\n};\n\nconst content = JSON.stringify(log, null, 2);\nconst binary = await this.helpers.prepareBinaryData(Buffer.from(content, 'utf8'), 'zenith26-sending-log.json', 'application/json');\n\nreturn [{\n  json: {\n    logFile: config.logFile,\n    rowsInLog: log.rows.length,\n    newRowsAdded: added,\n    validRecipients: stats.validRecipients,\n    invalidSkipped: stats.invalidSkipped,\n    duplicateSkipped: stats.duplicateSkipped,\n  },\n  binary: { data: binary },\n}];\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "f3babbc4-1b8a-50a6-8995-0ca19d3fb219",
+      "name": "Log: Initialize Campaign",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "={{ $('Campaign Settings').first().json.logFile }}",
+        "dataPropertyName": "data",
+        "options": {}
+      },
+      "id": "c1ca4938-693b-5da3-98de-a10e8e646a05",
+      "name": "Log: Save Campaign Header",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        1980,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst config = $('Campaign Settings').first().json;\nconst templateInfo = $('Load Email Template').first().json || {};\nconst template = templateInfo.html;\nconst mode = templateInfo.templateMode;\nconst stats = $('Take Campaign Stats').first().json;\n\nconst escapeHtml = (value) => String(value)\n  .replace(/&/g, '&amp;')\n  .replace(/</g, '&lt;')\n  .replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;')\n  .replace(/'/g, '&#39;');\n\n// Only the greeting changes: \"Hi Participant,\" (or {{name}}) becomes \"Hi <name>,\".\nconst personalize = (name) => {\n  const safeName = escapeHtml(name);\n  if (mode === 'placeholder') return template.split('{{name}}').join(safeName);\n  return template.replace('Hi Participant,', 'Hi ' + safeName + ',');\n};\n\nconst recipients = $input.all()\n  .map((i) => i.json)\n  .filter((j) => j && j.kind === 'recipient');\n\nconst configuredLimit = Number(config.previewHtmlLimit) || 0;\nconst renderLimit = configuredLimit > 0 ? configuredLimit : (config.dryRun ? 0 : 3);\n\nconst summary = {\n  totalRecords: stats.totalRecords,\n  validRecipients: stats.validRecipients,\n  invalidSkipped: stats.invalidSkipped,\n  duplicateSkipped: stats.duplicateSkipped,\n  sender: config.fromEmail,\n  subject: config.subject,\n  dryRun: config.dryRun,\n  testEmail: config.testEmail,\n};\n\nreturn recipients.map((recipient, index) => {\n  const render = renderLimit === 0 || index < renderLimit;\n  const html = render ? personalize(recipient.name) : '';\n  return {\n    json: {\n      name: recipient.name,\n      email: recipient.email,\n      emailKey: recipient.emailKey,\n      excelRow: recipient.excelRow,\n      greeting: 'Hi ' + recipient.name + ',',\n      toEmail: recipient.email,\n      fromEmail: config.fromEmail,\n      subject: config.subject,\n      html,\n      htmlRendered: render,\n      htmlLength: html.length,\n      campaignSummary: summary,\n    },\n  };\n});\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "cb8f6a51-f5ec-523f-8f3f-f0c8c07632a0",
+      "name": "Personalize Preview",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "maxItems": 1,
+        "keep": "firstItems",
+        "options": {}
+      },
+      "id": "02868640-7dda-5abd-b3fa-2a7ffeb24698",
+      "name": "Limit to Test Recipient",
+      "type": "n8n-nodes-base.limit",
+      "typeVersion": 1,
+      "position": [
+        1540,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "f3ea8fe4-febe-54a6-a2ce-f2caaa7e0ef3",
+              "leftValue": "={{ $('Campaign Settings').first().json.testEmail }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "85c74444-32ee-599a-bbf4-a06a89eb4a73",
+      "name": "Send Test Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $('Campaign Settings').first().json.fromEmail }}",
+        "toEmail": "={{ $('Campaign Settings').first().json.testEmail }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "html",
+        "html": "={{ $('Personalize Preview').first().json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "57d1179f-5501-50a0-a1c1-57ac158dd4cf",
+      "name": "Send Test Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1980,
+        140
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "afad213a-9bbd-585d-a5b9-0e759c717c85",
+              "leftValue": "={{ $('Campaign Settings').first().json.dryRun }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ed2cd688-d6c3-58f6-b690-a3c558bb4aee",
+      "name": "Dry Run?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        380
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "65ce9612-c562-5bf1-a7d5-09453ea598b5",
+      "name": "Dry Run Complete",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2420,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "resume": "form",
+        "formTitle": "ZENITH ’26 - approve the bulk email campaign",
+        "formDescription": "=Campaign ready to send.\n\nExcel rows read: {{ $('Take Campaign Stats').first().json.totalRecords }}\nValid recipients: {{ $('Take Campaign Stats').first().json.validRecipients }}\nDuplicate emails removed: {{ $('Take Campaign Stats').first().json.duplicateSkipped }}\nInvalid rows skipped: {{ $('Take Campaign Stats').first().json.invalidSkipped }}\n\nSender: {{ $('Campaign Settings').first().json.fromEmail }}\nSubject: {{ $('Campaign Settings').first().json.subject }}\nTest email reviewed at: {{ $('Campaign Settings').first().json.testEmail }}\n\nApprove to start sending one personalised email at a time. Reject to stop without sending.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Decision",
+              "fieldType": "dropdown",
+              "requiredField": true,
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "Approve"
+                  },
+                  {
+                    "option": "Reject"
+                  }
+                ]
+              }
+            },
+            {
+              "fieldLabel": "I reviewed the test email (greeting, images, links)",
+              "fieldType": "checkbox",
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "798164c3-217a-5686-86e7-6f7e3efa3e23",
+      "name": "Manual Approval",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2420,
+        480
+      ],
+      "webhookId": "7994c9bf-8324-5ab4-b10c-cd43b7a5b128"
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Reads the approval form and turns it into a single decision flag.\nconst data = $input.first().json || {};\nconst flat = {};\nfor (const [key, value] of Object.entries(data)) {\n  flat[key.toLowerCase().replace(/[^a-z]/g, '')] = value;\n}\n\nlet decision = '';\nfor (const key of Object.keys(flat)) {\n  if (key.includes('decision') || key.includes('approv') || key.includes('confirm')) {\n    decision = String(flat[key] === undefined || flat[key] === null ? '' : flat[key]);\n    break;\n  }\n}\n\nlet reviewed = false;\nfor (const value of Object.values(flat)) {\n  if (value === true || String(value).toLowerCase() === 'true') reviewed = true;\n}\n\nreturn [{\n  json: {\n    decision: decision.trim(),\n    approved: decision.trim().toLowerCase() === 'approve' && reviewed,\n    reviewedTestEmail: reviewed,\n    rawApproval: data,\n  },\n}];\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "ee50b144-47f2-5824-b04b-3b6a7edc5692",
+      "name": "Approval Received",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "47230898-ccc2-5f19-baaa-c2e12a20c6fd",
+              "leftValue": "={{ $json.approved }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "449a408e-da33-565d-a74b-0959a634ad27",
+      "name": "Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2860,
+        480
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "c705b854-2fdf-54d8-8e57-114c48f75bf3",
+      "name": "Campaign Rejected",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        3080,
+        620
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "={{ $('Campaign Settings').first().json.logFile }}",
+        "options": {}
+      },
+      "id": "e631d3be-994a-5694-b84f-75ee2a244e97",
+      "name": "Log: Read for Queue",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        3080,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst config = $('Campaign Settings').first().json;\n\nlet log = { campaign: {}, rows: [] };\ntry {\n  const buffer = await this.helpers.getBinaryDataBuffer(0, 'data');\n  log = JSON.parse(buffer.toString('utf8'));\n} catch (error) {\n  throw new Error('The sending log at ' + config.logFile + ' could not be read, so already-sent recipients cannot be detected. Sending stopped to avoid duplicate emails. Check that the file/folder still exists and rerun.');\n}\nconst rows = Array.isArray(log.rows) ? log.rows : [];\nconst byKey = new Map();\nrows.forEach((row) => byKey.set(String(row.emailKey || row.email || '').toLowerCase(), row));\n\nconst recipients = $('Personalize Preview').all()\n  .map((i) => i.json)\n  .filter((j) => j && j.kind !== 'stats' && j.emailKey);\n\n// Hourly / daily quota guard, measured from the persistent log so it survives restarts.\nconst now = Date.now();\nconst sentTimes = rows\n  .filter((row) => String(row.status) === 'Sent' && row.timestamp)\n  .map((row) => Date.parse(row.timestamp))\n  .filter((t) => Number.isFinite(t));\nconst sentLastHour = sentTimes.filter((t) => t >= now - 3600 * 1000).length;\nconst sentLastDay = sentTimes.filter((t) => t >= now - 24 * 3600 * 1000).length;\n\nconst notes = [];\nlet allowance = recipients.length;\nif (Number(config.maxPerHour) > 0) {\n  const left = Math.max(0, Number(config.maxPerHour) - sentLastHour);\n  allowance = Math.min(allowance, left);\n  if (left < recipients.length) notes.push('Hourly limit: ' + sentLastHour + ' of ' + config.maxPerHour + ' already sent in the last hour, so only ' + left + ' email(s) are permitted in this run.');\n}\nif (Number(config.maxPerDay) > 0) {\n  const left = Math.max(0, Number(config.maxPerDay) - sentLastDay);\n  allowance = Math.min(allowance, left);\n  if (left < recipients.length) notes.push('Daily limit: ' + sentLastDay + ' of ' + config.maxPerDay + ' already sent in the last 24 hours, so only ' + left + ' email(s) are permitted in this run.');\n}\n\nconst queue = [];\nlet alreadySent = 0;\nlet permanentlyFailed = 0;\nlet retriesExhausted = 0;\n\nfor (const recipient of recipients) {\n  const row = byKey.get(recipient.emailKey);\n  const status = row ? String(row.status || 'Pending') : 'Pending';\n\n  if (status === 'Sent') {\n    alreadySent += 1;\n    continue;\n  }\n  if (status === 'Skipped') {\n    permanentlyFailed += 1;\n    continue;\n  }\n  if (status === 'Failed') {\n    if (row.retryable === false) {\n      permanentlyFailed += 1;\n      continue;\n    }\n    if (Number(row.attempts || 0) >= Number(config.maxRetries)) {\n      retriesExhausted += 1;\n      continue;\n    }\n  }\n  if (queue.length >= allowance) continue;\n\n  queue.push({\n    json: {\n      ...recipient,\n      attemptNumber: Number((row && row.attempts) || 0) + 1,\n      previousStatus: status,\n      previousError: (row && row.errorMessage) || '',\n    },\n  });\n}\n\nconst control = {\n  queueEmpty: queue.length === 0,\n  queued: queue.length,\n  deferredByQuota: Math.max(0, recipients.length - alreadySent - permanentlyFailed - retriesExhausted - queue.length),\n  alreadySent,\n  permanentlyFailed,\n  retriesExhausted,\n  sentLastHour,\n  sentLastDay,\n  notes,\n};\n\nreturn [queue, [{ json: control }]];\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "9a691662-78df-558b-94d5-4845fc35292f",
+      "name": "Filter Send Queue",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3300,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "fb150c25-8604-5d2c-bdd8-62af1725792d",
+              "leftValue": "={{ $json.queueEmpty }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ac8944d7-8aba-5bbb-a4fa-b24b24afc15e",
+      "name": "Queue Empty?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3520,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "batchSize": "={{ $('Campaign Settings').first().json.batchSize }}",
+        "options": {
+          "reset": false
+        }
+      },
+      "id": "63b42729-0f1f-5ea6-9f6e-1da7ecfecdcb",
+      "name": "Loop Over Items",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        3520,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst recipient = $json;\nconst templateInfo = $('Load Email Template').first().json || {};\nconst config = $('Campaign Settings').first().json;\nconst template = templateInfo.html;\nconst mode = templateInfo.templateMode;\n\nconst escapeHtml = (value) => String(value)\n  .replace(/&/g, '&amp;')\n  .replace(/</g, '&lt;')\n  .replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;')\n  .replace(/'/g, '&#39;');\n\nconst safeName = escapeHtml(recipient.name);\nconst html = mode === 'placeholder'\n  ? template.split('{{name}}').join(safeName)\n  : template.replace('Hi Participant,', 'Hi ' + safeName + ',');\n\nreturn {\n  json: {\n    ...recipient,\n    greeting: 'Hi ' + recipient.name + ',',\n    toEmail: recipient.email,\n    fromEmail: config.fromEmail,\n    subject: config.subject,\n    html,\n    htmlLength: html.length,\n  },\n};\n",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "607893a6-bb40-5a2d-b9bf-881b7d31cf24",
+      "name": "Personalize Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3520,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $json.fromEmail }}",
+        "toEmail": "={{ $json.toEmail }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "html",
+        "html": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "abed12cd-8aa2-520b-baee-dcca1723fffa",
+      "name": "Send Email (SMTP)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        3740,
+        640
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst info = $json || {};\nconst paired = (($('Personalize Email').item || {}).json) || {};\n\nreturn {\n  json: {\n    name: paired.name || '',\n    email: paired.email || '',\n    emailKey: paired.emailKey || '',\n    sendStatus: 'Sent',\n    messageId: info.messageId || '',\n    providerResponse: info.response || '',\n    errorMessage: '',\n    attemptedAt: new Date().toISOString(),\n  },\n};\n",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "033d1984-4470-5605-9429-883f913a8eaa",
+      "name": "Result - Sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3960,
+        540
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst incoming = $json || {};\nconst paired = (($('Personalize Email').item || {}).json) || {};\n\nconst err = (incoming.error && typeof incoming.error === 'object') ? incoming.error : incoming;\nconst message = String(\n  err.message\n  || incoming.message\n  || (typeof incoming.error === 'string' ? incoming.error : '')\n  || 'Unknown SMTP error'\n);\n\nreturn {\n  json: {\n    name: paired.name || '',\n    email: paired.email || '',\n    emailKey: paired.emailKey || '',\n    sendStatus: 'Failed',\n    messageId: '',\n    errorMessage: message,\n    errorCode: String(err.code || incoming.code || ''),\n    httpCode: String(err.httpCode || incoming.httpCode || ''),\n    providerResponse: String(err.description || ''),\n    attemptedAt: new Date().toISOString(),\n  },\n};\n",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "06484a3d-1b7e-5129-a1d7-f70fd289d032",
+      "name": "Result - Failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3960,
+        760
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "={{ $('Campaign Settings').first().json.logFile }}",
+        "options": {}
+      },
+      "id": "e399d752-6f6e-57e7-af3f-6a3b19e9ae71",
+      "name": "Log: Read Before Update",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        4180,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst config = $('Campaign Settings').first().json;\nconst results = $input.all().map((i) => i.json).filter((j) => j && j.sendStatus);\n\nlet log;\ntry {\n  const buffer = await this.helpers.getBinaryDataBuffer(0, 'data');\n  log = JSON.parse(buffer.toString('utf8'));\n} catch (error) {\n  throw new Error('The sending log at ' + config.logFile + ' could not be read after the send attempt, so the result cannot be recorded. Sending stopped to avoid duplicate emails. Check the log file, then resume.');\n}\nif (!Array.isArray(log.rows)) {\n  throw new Error('The sending log at ' + config.logFile + ' has no \"rows\" array. Sending stopped to avoid duplicate emails.');\n}\n\nconst AUTH_RE = /(535|534|530|5\\.7\\.8|authentication|auth failed|invalid login|username and password not accepted|credentials|not authorized)/i;\nconst QUOTA_RE = /(quota|daily limit|daily sending limit|limit exceeded|exceeded.*limit|too many messages|5\\.4\\.5|5\\.7\\.0|mailbox.*full|storage.*exceeded)/i;\nconst RATE_RE = /(rate limit|rate-limit|too many requests|throttl|\\b429\\b|\\b421\\b|\\b450\\b|\\b451\\b|\\b452\\b)/i;\nconst PERM_RE = /(no such user|user unknown|unknown user|mailbox not found|does not exist|recipient address rejected|5\\.1\\.1|5\\.1\\.3|5\\.1\\.6|5\\.1\\.10|invalid recipient)/i;\n\nconst byKey = new Map();\nlog.rows.forEach((row) => byKey.set(String(row.emailKey || row.email || '').toLowerCase(), row));\n\nlet halted = false;\nlet haltReason = '';\nlet rateLimited = false;\n\nfor (const result of results) {\n  const key = String(result.emailKey || result.email || '').toLowerCase();\n  const row = byKey.get(key);\n  if (!row) continue;\n\n  // A recipient the provider already accepted is never downgraded or rewritten.\n  if (String(row.status) === 'Sent') continue;\n\n  const attemptedAt = result.attemptedAt || new Date().toISOString();\n  row.attempts = Number(row.attempts || 0) + 1;\n  row.timestamp = attemptedAt;\n  row.lastAttemptAt = attemptedAt;\n\n  if (result.sendStatus === 'Sent') {\n    row.status = 'Sent';\n    row.messageId = result.messageId || '';\n    row.errorMessage = '';\n    row.errorClass = '';\n    row.retryable = false;\n    row.sentAt = attemptedAt;\n    continue;\n  }\n\n  const message = String(result.errorMessage || '');\n  row.status = 'Failed';\n  row.messageId = '';\n  row.errorMessage = message;\n  row.errorCode = result.errorCode || '';\n  row.httpCode = result.httpCode || '';\n\n  if (PERM_RE.test(message)) {\n    row.retryable = false;\n    row.errorClass = 'permanent recipient/address error (not retried)';\n  } else if (AUTH_RE.test(message)) {\n    row.retryable = false;\n    row.errorClass = 'authentication failure';\n    halted = true;\n    haltReason = 'the mail account rejected the login (' + message + ')';\n  } else if (RATE_RE.test(message)) {\n    // Checked before the quota rule on purpose: \"rate limit exceeded\" also contains \"limit exceeded\".\n    row.retryable = true;\n    row.errorClass = 'rate limited';\n    rateLimited = true;\n  } else if (QUOTA_RE.test(message)) {\n    row.retryable = true;\n    row.errorClass = 'quota / daily limit';\n    halted = true;\n    haltReason = 'the provider reports a quota or daily sending limit (' + message + ')';\n  } else {\n    row.retryable = true;\n    row.errorClass = 'temporary SMTP/network error';\n  }\n}\n\nlog.campaign = log.campaign || {};\nlog.campaign.updatedAt = new Date().toISOString();\nconst sent = log.rows.filter((row) => row.status === 'Sent').length;\nlog.campaign.progress = { sent, total: log.rows.length };\n\nconst content = JSON.stringify(log, null, 2);\nconst binary = await this.helpers.prepareBinaryData(Buffer.from(content, 'utf8'), 'zenith26-sending-log.json', 'application/json');\n\nreturn [{\n  json: {\n    halted,\n    haltReason,\n    rateLimited,\n    pauseSeconds: rateLimited ? Number(config.cooldownSeconds) : Number(config.delaySeconds),\n    processedNow: results.length,\n    sentSoFar: sent,\n    totalRows: log.rows.length,\n  },\n  binary: { data: binary },\n}];\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "14361ce5-fd65-576e-9d93-9e2abeb726b6",
+      "name": "Log: Merge Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4400,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "={{ $('Campaign Settings').first().json.logFile }}",
+        "dataPropertyName": "data",
+        "options": {}
+      },
+      "id": "f3869035-5da1-54c0-a773-2271b138d664",
+      "name": "Log: Save After Update",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        4620,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "ca8142b6-0deb-584e-94d8-e9be5c1e432c",
+              "leftValue": "={{ $json.halted }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "276e4141-5960-52f0-9ddd-76e5206ca8ce",
+      "name": "Stop Sending?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4840,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst data = $input.first().json || {};\nconst reason = data.haltReason || 'the provider refused the connection';\nthrow new Error('ZENITH\\'26 sending STOPPED: ' + reason + '. Emails the provider already accepted are marked Sent in the log; every remaining recipient stays Pending/Failed there. Fix the mailbox or quota problem, then run the form again with dry-run off to resume from the next unsent recipient. Nothing is resent to anyone already marked Sent.');\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "84d6cb62-7ccd-57ea-b59a-e6d5b5098847",
+      "name": "Halt: Sending Stopped",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5060,
+        780
+      ]
+    },
+    {
+      "parameters": {
+        "amount": "={{ $json.pauseSeconds }}",
+        "unit": "seconds",
+        "options": {}
+      },
+      "id": "c67c3d6f-b8a0-5dae-88cb-7554b7576e74",
+      "name": "Delay / Cooldown",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        5060,
+        540
+      ],
+      "webhookId": "037f173d-7fd4-5a89-ae87-f28df927cf89"
+    },
+    {
+      "parameters": {
+        "operation": "read",
+        "fileSelector": "={{ $('Campaign Settings').first().json.logFile }}",
+        "options": {}
+      },
+      "id": "87bfd08c-fec9-5a37-9571-b4c9c553710e",
+      "name": "Log: Read Final",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        3740,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst config = $('Campaign Settings').first().json;\nconst buffer = await this.helpers.getBinaryDataBuffer(0, 'data');\nconst log = JSON.parse(buffer.toString('utf8'));\nconst rows = Array.isArray(log.rows) ? log.rows : [];\nconst campaign = log.campaign || {};\n\nconst count = (status) => rows.filter((row) => String(row.status) === status).length;\nconst attempted = rows.filter((row) => Number(row.attempts || 0) > 0).length;\nconst sent = count('Sent');\nconst failed = count('Failed');\nconst pending = count('Pending');\nconst skipped = count('Skipped');\n\nconst summary = {\n  event: campaign.event || 'ZENITH\\u201926 - The AI Voyage',\n  sender: campaign.sender || config.fromEmail,\n  subject: campaign.subject || config.subject,\n  totalRecordsInExcel: campaign.totalRecords === undefined ? rows.length : campaign.totalRecords,\n  validRecipients: campaign.validRecipients === undefined ? rows.length : campaign.validRecipients,\n  invalidRecordsSkipped: campaign.invalidSkipped || 0,\n  duplicateEmailsSkipped: campaign.duplicateSkipped || 0,\n  totalEmailsAttempted: attempted,\n  successfullyAccepted: sent,\n  failed,\n  pending,\n  skipped,\n  startTime: campaign.startedAt || '',\n  completionTime: new Date().toISOString(),\n  logFile: config.logFile,\n  reportFile: config.reportFile,\n  invalidDetails: campaign.invalidDetails || [],\n  duplicateDetails: campaign.duplicateDetails || [],\n};\n\nconst lines = [\n  'ZENITH\\u201926 BULK EMAIL - FINAL REPORT',\n  '=====================================',\n  'Sender: ' + summary.sender,\n  'Subject: ' + summary.subject,\n  '',\n  'Total records in Excel: ' + summary.totalRecordsInExcel,\n  'Valid recipients: ' + summary.validRecipients,\n  'Invalid records skipped: ' + summary.invalidRecordsSkipped,\n  'Duplicate email addresses skipped: ' + summary.duplicateEmailsSkipped,\n  '',\n  'Total emails attempted: ' + summary.totalEmailsAttempted,\n  'Successfully accepted by provider: ' + summary.successfullyAccepted,\n  'Failed: ' + summary.failed,\n  'Pending: ' + summary.pending,\n  'Marked skipped: ' + summary.skipped,\n  '',\n  'Start time: ' + summary.startTime,\n  'Completion time: ' + summary.completionTime,\n  '',\n  'Serving log (JSON): ' + summary.logFile,\n  'Excel report: ' + summary.reportFile,\n];\n\nconst sheetRows = rows.map((row) => ({\n  json: {\n    Name: row.name || '',\n    Email: row.email || '',\n    Status: row.status || 'Pending',\n    Timestamp: row.timestamp || '',\n    'Message ID': row.messageId || '',\n    'Error Message': row.errorMessage || '',\n    Attempts: Number(row.attempts || 0),\n    'Error Class': row.errorClass || '',\n  },\n}));\n\nconst summaryBinary = await this.helpers.prepareBinaryData(\n  Buffer.from(JSON.stringify({ summary, rows }, null, 2), 'utf8'),\n  'zenith26-final-report.json',\n  'application/json',\n);\n\nreturn [\n  sheetRows,\n  [{\n    json: { ...summary, text: lines.join('\\n') },\n    binary: { data: summaryBinary },\n  }],\n];\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "38f2682c-7620-5884-9d43-ffe5f5f5e7c5",
+      "name": "Build Final Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3960,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "toFile",
+        "fileFormat": "xlsx",
+        "binaryPropertyName": "data",
+        "options": {
+          "fileName": "zenith26-sending-log.xlsx",
+          "sheetName": "Sending Log",
+          "headerRow": true
+        }
+      },
+      "id": "d521f516-17bd-5aea-9a01-bfb65b67f20c",
+      "name": "Export Log to XLSX",
+      "type": "n8n-nodes-base.spreadsheetFile",
+      "typeVersion": 2,
+      "position": [
+        4180,
+        -20
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "={{ $('Campaign Settings').first().json.reportFile }}",
+        "dataPropertyName": "data",
+        "options": {}
+      },
+      "id": "90b8a9ef-f90b-5076-8c8d-d275a00b28e2",
+      "name": "Save Report (XLSX)",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        4400,
+        -20
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "={{ $('Campaign Settings').first().json.summaryFile }}",
+        "dataPropertyName": "data",
+        "options": {}
+      },
+      "id": "f2c9f4ee-433c-520b-9227-f57b1e0682be",
+      "name": "Save Summary (JSON)",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        4180,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst data = $json || {};\nconst config = $('Campaign Settings').first().json;\nreturn [{\n  json: {\n    report: data.text || 'No report text was produced.',\n    excelReport: config.reportFile,\n    jsonReport: config.summaryFile,\n    logFile: config.logFile,\n  },\n}];\n",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "71aee502-e4de-59cb-9f5b-f1d1ba58c1ae",
+      "name": "Final Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4400,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## ZENITH'26 - bulk personalised email\n\n1. Upload the participants .xlsx (columns **Name**, **Email**) in the form.\n2. The sheet is validated and de-duplicated, and every recipient is written to the persistent log as *Pending*.\n3. Personalised HTML is generated from your template (only the greeting changes).\n4. One **test email** is sent to the address you entered.\n5. You approve the campaign in the approval form - nothing is sent before that.\n6. Emails go out one at a time with a delay; the log is rewritten after every attempt.\n\nDry run is ON unless you pick **false** in the form.",
+        "height": 300,
+        "width": 720,
+        "color": 4
+      },
+      "id": "62e59a34-ec23-5058-8124-87996871f60a",
+      "name": "Note: How this workflow runs",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Before the first run\n\n**Campaign Settings** node:\n- `fromEmail` = the organization's official address (required)\n- `dataDir` = existing folder for the log + report\n- `delaySeconds`, `batchSize`, `maxRetries`\n- `maxPerHour` / `maxPerDay` = provider limits (0 = no cap)\n\nAttach the **same SMTP / Microsoft 365 / Google Workspace credential** to\n*Send Test Email* and *Send Email (SMTP)*. No password is stored in this file.",
+        "height": 260,
+        "width": 420,
+        "color": 5
+      },
+      "id": "ee32e130-24fe-5e69-9be1-1afd9b901425",
+      "name": "Note: Configure before first run",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2140,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Resume after an interruption\n\nRun the form again with the same spreadsheet and dry run = false, then approve.\nRecipients already marked **Sent** in the log are skipped, **Pending** and retryable\n**Failed** rows continue, and invalid addresses are never retried.\n\nSending stops by itself on authentication failure or a quota/daily-limit answer\n(*Halt: Sending Stopped*), and pauses for the cooldown on a rate limit.",
+        "height": 200,
+        "width": 640,
+        "color": 3
+      },
+      "id": "bb495936-22b7-59ae-acd9-8c90a169b1b0",
+      "name": "Note: Resume and stop behaviour",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        4680,
+        860
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Persistent log\n\n`zenith26-sending-log.json` in `dataDir` holds the campaign summary and one row per\nrecipient (Name, Email, Status, Timestamp, Message ID, Error Message, Attempts).\nIt is rewritten after **every** attempt, so a crash never loses progress.\n\nKeep the file to resume a campaign. Move it aside to start a completely fresh campaign.",
+        "height": 200,
+        "width": 520,
+        "color": 6
+      },
+      "id": "11447831-d0a1-552d-be09-1becee8cacd5",
+      "name": "Note: Log file",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1540,
+        800
+      ]
+    }
+  ],
+  "connections": {
+    "Upload & Run (Form)": {
+      "main": [
+        [
+          {
+            "node": "Campaign Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Campaign Settings": {
+      "main": [
+        [
+          {
+            "node": "Normalize Upload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Upload": {
+      "main": [
+        [
+          {
+            "node": "Load Email Template",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Email Template": {
+      "main": [
+        [
+          {
+            "node": "Extract Spreadsheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Spreadsheet": {
+      "main": [
+        [
+          {
+            "node": "Validate & Deduplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Deduplicate": {
+      "main": [
+        [
+          {
+            "node": "Take Campaign Stats",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Personalize Preview",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Take Campaign Stats": {
+      "main": [
+        [
+          {
+            "node": "Log: Read Existing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log: Read Existing": {
+      "main": [
+        [
+          {
+            "node": "Log: Initialize Campaign",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log: Initialize Campaign": {
+      "main": [
+        [
+          {
+            "node": "Log: Save Campaign Header",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Personalize Preview": {
+      "main": [
+        [
+          {
+            "node": "Limit to Test Recipient",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Limit to Test Recipient": {
+      "main": [
+        [
+          {
+            "node": "Send Test Email?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Test Email?": {
+      "main": [
+        [
+          {
+            "node": "Send Test Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Dry Run?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Test Email": {
+      "main": [
+        [
+          {
+            "node": "Dry Run?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dry Run?": {
+      "main": [
+        [
+          {
+            "node": "Dry Run Complete",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manual Approval",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Approval": {
+      "main": [
+        [
+          {
+            "node": "Approval Received",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Received": {
+      "main": [
+        [
+          {
+            "node": "Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved?": {
+      "main": [
+        [
+          {
+            "node": "Log: Read for Queue",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Campaign Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log: Read for Queue": {
+      "main": [
+        [
+          {
+            "node": "Filter Send Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Send Queue": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Items",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Queue Empty?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Queue Empty?": {
+      "main": [
+        [
+          {
+            "node": "Log: Read Final",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Loop Over Items": {
+      "main": [
+        [
+          {
+            "node": "Log: Read Final",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Personalize Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Personalize Email": {
+      "main": [
+        [
+          {
+            "node": "Send Email (SMTP)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email (SMTP)": {
+      "main": [
+        [
+          {
+            "node": "Result - Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Result - Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Result - Sent": {
+      "main": [
+        [
+          {
+            "node": "Log: Read Before Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Result - Failed": {
+      "main": [
+        [
+          {
+            "node": "Log: Read Before Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log: Read Before Update": {
+      "main": [
+        [
+          {
+            "node": "Log: Merge Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log: Merge Result": {
+      "main": [
+        [
+          {
+            "node": "Log: Save After Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log: Save After Update": {
+      "main": [
+        [
+          {
+            "node": "Stop Sending?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stop Sending?": {
+      "main": [
+        [
+          {
+            "node": "Halt: Sending Stopped",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Delay / Cooldown",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delay / Cooldown": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log: Read Final": {
+      "main": [
+        [
+          {
+            "node": "Build Final Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Final Summary": {
+      "main": [
+        [
+          {
+            "node": "Export Log to XLSX",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Save Summary (JSON)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Export Log to XLSX": {
+      "main": [
+        [
+          {
+            "node": "Save Report (XLSX)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Summary (JSON)": {
+      "main": [
+        [
+          {
+            "node": "Final Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {},
+  "versionId": "1fb294fd-cdc8-53f7-aed3-f3d3381369ec",
+  "meta": {
+    "instanceId": ""
+  },
+  "tags": []
+}

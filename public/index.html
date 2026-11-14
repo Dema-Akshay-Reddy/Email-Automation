@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZENITH'26 — bulk email</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="mark">ZENITH<span class="tick">'26</span></span>
+    <span class="sub">bulk email</span>
+  </div>
+  <div class="pills" id="pills"></div>
+</header>
+
+<main>
+  <section class="card">
+    <h2><span class="step">1</span> Load the participant list</h2>
+    <p class="muted">An Excel <code>.xlsx</code> file whose first row has the columns <code>Name</code> and <code>Email</code>.</p>
+
+    <div class="grid">
+      <label class="field">
+        <span>Participant file</span>
+        <input type="file" id="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
+      </label>
+      <label class="field">
+        <span>Test email address</span>
+        <input type="email" id="testEmail" placeholder="you@your-organisation.edu" autocomplete="email">
+      </label>
+    </div>
+
+    <label class="check">
+      <input type="checkbox" id="dryRun" checked>
+      <span><strong>Dry run</strong> — validate and preview only; no email is sent to participants</span>
+    </label>
+    <label class="check" id="freshWrap" hidden>
+      <input type="checkbox" id="fresh">
+      <span>Start a brand-new campaign (archives the current log; sent history is kept on disk)</span>
+    </label>
+
+    <div class="actions">
+      <button id="uploadBtn" class="primary">Load list</button>
+      <span class="msg" id="uploadMsg"></span>
+    </div>
+  </section>
+
+  <section class="card" id="campaignCard" hidden>
+    <h2><span class="step">2</span> Review and approve</h2>
+    <div class="chips" id="chips"></div>
+    <p class="meta" id="meta"></p>
+    <div class="banner" id="banner" hidden></div>
+
+    <div class="actions">
+      <button id="testBtn">Send test email</button>
+      <button id="approveBtn" class="danger" disabled>Approve &amp; start sending</button>
+      <button id="stopBtn" class="ghost" hidden>Stop after current email</button>
+      <a class="btn ghost" id="xlsxLink" href="/api/report.xlsx">Excel report</a>
+      <a class="btn ghost" id="jsonLink" href="/api/report.json">JSON report</a>
+      <button id="reportBtn" class="ghost">Generate report</button>
+    </div>
+    <p class="hint" id="approveHint"></p>
+
+    <div id="progressWrap" hidden>
+      <div class="bar"><div id="barFill"></div></div>
+      <p class="muted" id="progressText"></p>
+    </div>
+
+    <details id="skipped" hidden>
+      <summary>Skipped rows — invalid and duplicate entries</summary>
+      <div id="skippedBody" class="skippedBody"></div>
+    </details>
+  </section>
+
+  <section class="split" id="review" hidden>
+    <div class="card">
+      <h2><span class="step">3</span> Recipients</h2>
+      <div class="filters">
+        <input id="search" placeholder="Filter by name or email" autocomplete="off">
+        <select id="statusFilter">
+          <option value="">All statuses</option>
+          <option value="Pending">Pending</option>
+          <option value="Sent">Sent</option>
+          <option value="Failed">Failed</option>
+          <option value="Sending (interrupted)">Interrupted</option>
+        </select>
+      </div>
+      <div class="tableWrap">
+        <table id="table">
+          <thead>
+            <tr><th>Name</th><th>Email</th><th>Status</th><th class="num">Tries</th><th>Detail</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <button id="prev" class="ghost">‹ Prev</button>
+        <span id="pageInfo" class="muted"></span>
+        <button id="next" class="ghost">Next ›</button>
+      </div>
+    </div>
+
+    <div class="card previewCard">
+      <h2>Email preview</h2>
+      <p class="muted" id="previewWho">Select a recipient to preview their message.</p>
+      <iframe id="preview" title="Email preview" sandbox="allow-same-origin"></iframe>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>
