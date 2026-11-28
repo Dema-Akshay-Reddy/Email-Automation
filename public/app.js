@@ -57,12 +57,49 @@ function chip(label, value, tone) {
   return '<div class="chip ' + (tone || '') + '"><span>' + label + '</span><strong>' + value + '</strong></div>';
 }
 
+function renderTemplate() {
+  const box = el('templateInfo');
+  const template = state.status && state.status.template;
+  if (!template) {
+    box.className = 'templateInfo mono';
+    box.textContent = 'Not checked yet.';
+    return;
+  }
+  if (!template.ok) {
+    box.className = 'templateInfo mono bad';
+    box.textContent = 'Problem: ' + template.error;
+    return;
+  }
+  box.className = 'templateInfo mono';
+  const lines = [
+    escapeHtml(template.file),
+    template.length.toLocaleString() + ' characters · greeting “' + escapeHtml(template.salutation || '') + ' ' + 'Participant,”',
+  ];
+  if (template.title) lines.push('Title: ' + escapeHtml(template.title));
+  if (template.warnings && template.warnings.length) {
+    lines.push('<span class="warnText">' + escapeHtml(template.warnings.join(' · ')) + '</span>');
+  }
+  box.innerHTML = lines.join('<br>');
+}
+
+/** The approve gate is keyed to the template too: a new template needs a new test email. */
+function testGateKey() {
+  const campaign = state.status && state.status.campaign;
+  if (!campaign) return '';
+  const template = state.status && state.status.template;
+  const fingerprint = template && template.ok ? template.file + '@' + (template.modifiedAt || 0) : 'none';
+  return 'z26-test-sent-' + campaign.id + '-' + fingerprint;
+}
+
 function renderCampaign() {
   const status = state.status;
   const campaign = status && status.campaign;
   el('campaignCard').hidden = !campaign;
-  el('review').hidden = !campaign;
   el('freshWrap').hidden = !campaign;
+  // The preview stays visible without a list so an uploaded template can be checked at once.
+  el('review').hidden = false;
+  el('review').classList.toggle('single', !campaign);
+  el('recipientsCard').hidden = !campaign;
   if (!campaign) return;
 
   const counts = campaign.counts || {};
@@ -80,7 +117,10 @@ function renderCampaign() {
   el('meta').innerHTML =
     '<strong>' + escapeHtml(campaign.sourceFile || '') + '</strong> · ' +
     'from <strong>' + escapeHtml(campaign.sender || 'sender not set') + '</strong> · ' +
-    'subject “' + escapeHtml(campaign.subject || '') + '”';
+    'subject “' + escapeHtml(campaign.subject || '') + '”' +
+    (status.template && status.template.ok
+      ? ' · template “' + escapeHtml(status.template.file) + '”'
+      : '');
 
   const runner = status.runner || {};
   const run = campaign.run || {};
@@ -172,7 +212,9 @@ async function refreshStatus() {
     document.getElementById('testEmail').value =
       document.getElementById('testEmail').value || state.status.campaign.testEmail || '';
   }
+  state.testSent = state.status.campaign ? sessionStorage.getItem(testGateKey()) === '1' : false;
   renderPills();
+  renderTemplate();
   renderCampaign();
   schedulePoll();
 }
@@ -239,14 +281,74 @@ function renderTable() {
 }
 
 async function showPreview(emailKey) {
-  if (!emailKey) return;
+  const key = emailKey || '';
   try {
-    const payload = await api('/api/preview?key=' + encodeURIComponent(emailKey));
-    state.previewKey = emailKey;
-    el('previewWho').textContent = 'Personalised for ' + payload.name + ' <' + payload.email + '> · greeting: “' + payload.greeting + '”';
+    const payload = await api('/api/preview' + (key ? '?key=' + encodeURIComponent(key) : ''));
+    state.previewKey = key;
+    const who = payload.email
+      ? 'Personalised for ' + payload.name + ' <' + payload.email + '>'
+      : 'Sample preview for “' + payload.name + '” — load a participant list to preview a real recipient';
+    const file = payload.template && payload.template.file ? ' · template “' + payload.template.file + '”' : '';
+    el('previewWho').textContent = who + ' · greeting: “' + payload.greeting + '”' + file;
     el('preview').srcdoc = payload.html;
   } catch (error) {
     toast(error.message, 'error');
+  }
+}
+
+function readAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+    reader.onerror = () => reject(new Error('Could not read the file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadTemplate() {
+  const input = el('templateFile');
+  if (!input.files || !input.files.length) {
+    toast('Choose the email template .html file first.', 'error');
+    return;
+  }
+  const button = el('templateBtn');
+  const file = input.files[0];
+  button.disabled = true;
+  el('templateMsg').className = 'msg';
+  el('templateMsg').textContent = 'Checking template…';
+
+  try {
+    const base64 = await readAsBase64(file);
+    const payload = await api('/api/template', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: file.name, dataBase64: base64 }),
+    });
+
+    const template = payload.template;
+    el('templateMsg').className = 'msg';
+    el('templateMsg').textContent =
+      file.name + ' is now in use — ' + template.length.toLocaleString() + ' characters, greeting “' +
+      template.salutation + ' Participant,”';
+    input.value = '';
+
+    if (payload.warnings && payload.warnings.length) {
+      toast('Template loaded, with warnings: ' + payload.warnings.join(' · '), 'warn');
+    } else {
+      toast('Template loaded. Send a test email before approving.', 'ok');
+    }
+
+    await refreshStatus();
+    // Always reload the preview so it shows the template that is now active.
+    await showPreview(state.previewKey);
+  } catch (error) {
+    const text = error.message + (error.payload && error.payload.hint ? ' ' + error.payload.hint : '');
+    // Keep the reason next to the button too: an unnoticed toast looked like a silent failure.
+    el('templateMsg').className = 'msg bad';
+    el('templateMsg').textContent = text;
+    toast(text, 'error');
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -268,12 +370,7 @@ async function upload() {
 
   try {
     const file = fileInput.files[0];
-    const base64 = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
-      reader.onerror = () => reject(new Error('Could not read the file.'));
-      reader.readAsDataURL(file);
-    });
+    const base64 = await readAsBase64(file);
 
     const payload = await api('/api/campaign', {
       method: 'POST',
@@ -300,7 +397,7 @@ async function upload() {
     if (payload.template && payload.template.warnings && payload.template.warnings.length) {
       toast('Template warnings: ' + payload.template.warnings.join(' · '), 'error');
     }
-    state.testSent = sessionStorage.getItem('z26-test-sent-' + payload.campaign.id) === '1';
+    state.testSent = false;
     state.page = 0;
     state.previewKey = '';
     await refreshStatus();
@@ -328,7 +425,7 @@ async function sendTest() {
       body: JSON.stringify({ to, key: state.previewKey || '' }),
     });
     state.testSent = true;
-    if (state.status.campaign) sessionStorage.setItem('z26-test-sent-' + state.status.campaign.id, '1');
+    if (state.status.campaign) sessionStorage.setItem(testGateKey(), '1');
     toast(payload.message, payload.mode === 'preview' ? 'warn' : 'ok');
     await refreshStatus();
   } catch (error) {
@@ -390,6 +487,7 @@ async function generateReport() {
 }
 
 el('uploadBtn').addEventListener('click', upload);
+el('templateBtn').addEventListener('click', uploadTemplate);
 el('testBtn').addEventListener('click', sendTest);
 el('approveBtn').addEventListener('click', approve);
 el('stopBtn').addEventListener('click', stop);
@@ -407,10 +505,11 @@ el('table').addEventListener('click', (event) => {
   try {
     await refreshStatus();
     if (state.status.campaign) {
-      const id = state.status.campaign.id;
-      state.testSent = sessionStorage.getItem('z26-test-sent-' + id) === '1';
+      state.testSent = sessionStorage.getItem(testGateKey()) === '1';
       await refreshRecipients();
       renderCampaign();
+    } else {
+      await showPreview('');
     }
   } catch (error) {
     toast('Could not reach the app server: ' + error.message, 'error');

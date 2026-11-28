@@ -13,7 +13,7 @@ const os = require('os');
 const path = require('path');
 const ExcelJS = require('exceljs');
 const { getConfig } = require('../src/config');
-const { loadTemplate, renderEmail } = require('../src/template');
+const { loadTemplate, loadTemplateFromHtml, renderEmail } = require('../src/template');
 const { readWorkbook, normalizeRecipients } = require('../src/recipients');
 const { createTransport, verifyTransport } = require('../src/mailer');
 const { writeReports } = require('../src/report');
@@ -42,6 +42,13 @@ async function sampleWorkbook() {
   ok('template loaded', template.length + ' characters, greeting mode "' + template.mode + '"');
   if (template.warnings.length) console.log('    warnings: ' + template.warnings.join('; '));
 
+  // The browser upload path validates the same HTML before saving it.
+  const uploaded = loadTemplateFromHtml(template.html, 'uploaded copy');
+  if (uploaded.length !== template.length || uploaded.mode !== template.mode) {
+    throw new Error('an uploaded template is not validated the same way as the file on disk');
+  }
+  ok('template upload path', 'accepts the same file (' + uploaded.salutation + ' Participant,)');
+
   const rows = await readWorkbook(await sampleWorkbook());
   const list = normalizeRecipients(rows.rows);
   ok('spreadsheet parsed', rows.rows.length + ' data rows');
@@ -52,7 +59,11 @@ async function sampleWorkbook() {
   ok('names preserved', list.valid.map((r) => r.name).join(', '));
 
   const rendered = renderEmail(template, 'Rahul Sharma');
-  if (!rendered.html.includes('Hi Rahul Sharma,') || rendered.html.includes('Hi Participant,')) {
+  if (
+    !rendered.html.includes(rendered.greeting) ||
+    !rendered.html.includes('Rahul Sharma,') ||
+    /\b(Hi|Dear|Hello)\s+Participant,/.test(rendered.html)
+  ) {
     throw new Error('personalisation failed');
   }
   if (rendered.html.length < template.length - 50) throw new Error('the template body was truncated');

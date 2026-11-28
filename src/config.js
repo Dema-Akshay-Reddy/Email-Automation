@@ -48,9 +48,24 @@ function boolean(key, fallback) {
   return fallback;
 }
 
+/** The template last uploaded in the browser wins over the bundled one. */
+function resolveActiveTemplate(fallback, pointerFile) {
+  try {
+    const state = JSON.parse(fs.readFileSync(pointerFile, 'utf8'));
+    if (state && state.path && fs.existsSync(state.path)) return state.path;
+  } catch (error) {
+    /* no template uploaded yet */
+  }
+  return fallback;
+}
+
 function getConfig() {
   const dataDir = path.resolve(ROOT, read('DATA_DIR', 'data'));
   fs.mkdirSync(path.join(dataDir, 'preview'), { recursive: true });
+
+  const defaultTemplateFile = path.join(ROOT, 'ZENITH26_Email_Template.html');
+  const templateDir = path.join(dataDir, 'templates');
+  const templatePointer = path.join(dataDir, 'active-template.json');
 
   const smtpUser = read('SMTP_USER', '');
   const smtpHost = read('SMTP_HOST', '');
@@ -64,7 +79,10 @@ function getConfig() {
     archiveDir: path.join(dataDir, 'archive'),
     reportXlsx: path.join(dataDir, 'zenith26-sending-log.xlsx'),
     reportJson: path.join(dataDir, 'zenith26-final-report.json'),
-    templateFile: path.join(ROOT, 'ZENITH26_Email_Template.html'),
+    defaultTemplateFile,
+    templateDir,
+    templatePointer,
+    templateFile: resolveActiveTemplate(defaultTemplateFile, templatePointer),
 
     port: number('PORT', 4321),
     host: '127.0.0.1',
@@ -82,7 +100,7 @@ function getConfig() {
 
     fromEmail: read('FROM_EMAIL', smtpUser),
     fromName: read('FROM_NAME', 'Team SCOPE'),
-    subject: read('SUBJECT', 'You Took on ZENITH\u201925. Ready for What\u2019s Next?'),
+    subject: read('SUBJECT', 'Important updates for ZENITH 2K26 participants'),
 
     delaySeconds: number('DELAY_SECONDS', 3),
     batchSize: Math.max(1, number('BATCH_SIZE', 50)),

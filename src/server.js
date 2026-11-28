@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { getConfig } = require('./config');
 const { Store } = require('./store');
-const { loadTemplate, renderEmail } = require('./template');
+const { loadTemplate, loadTemplateFromHtml, renderEmail } = require('./template');
 const { readWorkbook, normalizeRecipients } = require('./recipients');
 const { Runner, reconcileInterrupted } = require('./runner');
 const { buildSummary, writeReports } = require('./report');
@@ -28,13 +28,22 @@ reconcileInterrupted(store, config);
 function templateStatus() {
   try {
     const template = loadTemplate(config.templateFile);
+    let modifiedAt = 0;
+    try {
+      modifiedAt = fs.statSync(template.source).mtimeMs;
+    } catch (error) {
+      /* status only */
+    }
     return {
       ok: true,
       length: template.length,
       mode: template.mode,
+      salutation: template.salutation,
       warnings: template.warnings,
       file: path.basename(template.source),
       title: template.subjectTitle,
+      modifiedAt,
+      uploaded: path.resolve(template.source).startsWith(path.resolve(config.templateDir) + path.sep),
     };
   } catch (error) {
     return { ok: false, error: error.message, hint: error.hint || '' };
@@ -215,6 +224,71 @@ async function handleApi(req, res, url) {
     });
   }
 
+  if (req.method === 'POST' && route === '/api/template') {
+    if (runner.isBusy()) {
+      return sendJson(res, 409, { error: 'A campaign is currently sending. Stop it before changing the email template.' });
+    }
+    const body = await readJson(req);
+    if (!body.dataBase64) return sendJson(res, 400, { error: 'No template file was uploaded.' });
+
+    let buffer;
+    try {
+      buffer = Buffer.from(String(body.dataBase64), 'base64');
+    } catch (error) {
+      return sendJson(res, 400, { error: 'The uploaded template could not be decoded.' });
+    }
+    if (buffer.length === 0) return sendJson(res, 400, { error: 'The uploaded template is empty.' });
+    if (buffer.length > 5 * 1024 * 1024) return sendJson(res, 413, { error: 'The template is larger than 5 MB.' });
+
+    const html = buffer.toString('utf8');
+    let template;
+    try {
+      template = loadTemplateFromHtml(html, String(body.filename || 'template.html'));
+    } catch (error) {
+      return sendJson(res, 400, { error: error.message, hint: error.hint || '' });
+    }
+
+    const safeName =
+      path
+        .basename(String(body.filename || 'template.html'))
+        .replace(/[^A-Za-z0-9._-]/g, '_')
+        .slice(-80) || 'template.html';
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const target = path.join(config.templateDir, stamp + '-' + safeName);
+
+    fs.mkdirSync(config.templateDir, { recursive: true });
+    fs.writeFileSync(target, html, 'utf8');
+    fs.writeFileSync(
+      config.templatePointer,
+      JSON.stringify({ path: target, originalName: safeName, savedAt: new Date().toISOString() }, null, 2),
+      'utf8'
+    );
+    // Apply immediately for this run; the pointer file applies it again after a restart.
+    config.templateFile = target;
+
+    // Keep the campaign record honest about which template is going out.
+    const campaign = store.load();
+    if (campaign) {
+      campaign.template = {
+        path: target,
+        length: template.length,
+        mode: template.mode,
+        warnings: template.warnings,
+        originalName: safeName,
+      };
+      store.save(campaign);
+    }
+
+    return sendJson(res, 200, {
+      ok: true,
+      file: path.basename(target),
+      originalName: safeName,
+      title: template.subjectTitle,
+      warnings: template.warnings,
+      template: templateStatus(),
+    });
+  }
+
   if (req.method === 'GET' && route === '/api/recipients') {
     const campaign = store.load();
     if (!campaign) return sendJson(res, 404, { error: 'No campaign yet.' });
@@ -233,14 +307,28 @@ async function handleApi(req, res, url) {
   }
 
   if (req.method === 'GET' && route === '/api/preview') {
+    // A list is optional: the template can be previewed before any Excel is loaded.
     const campaign = store.load();
-    if (!campaign) return sendJson(res, 404, { error: 'No campaign yet.' });
     const key = String(url.searchParams.get('key') || '').toLowerCase();
-    const row = campaign.rows.find((entry) => entry.emailKey === key) || campaign.rows.find((entry) => entry.active !== false);
-    if (!row) return sendJson(res, 404, { error: 'Recipient not found.' });
+    const row = campaign
+      ? campaign.rows.find((entry) => entry.emailKey === key) || campaign.rows.find((entry) => entry.active !== false)
+      : null;
     const template = loadTemplate(config.templateFile);
-    const { html, greeting } = renderEmail(template, row.name);
-    return sendJson(res, 200, { ok: true, name: row.name, email: row.email, greeting, html, subject: config.subject, sender: config.fromEmail });
+    const name = row ? row.name : 'Sample Participant';
+    const { html, greeting } = renderEmail(template, name);
+    return sendJson(res, 200, {
+      ok: true,
+      name,
+      email: row ? row.email : '',
+      greeting,
+      html,
+      subject: config.subject,
+      sender: config.fromEmail,
+      template: {
+        file: path.basename(template.source),
+        uploaded: path.resolve(template.source).startsWith(path.resolve(config.templateDir) + path.sep),
+      },
+    });
   }
 
   if (req.method === 'POST' && route === '/api/test-email') {
@@ -385,7 +473,12 @@ server.listen(config.port, config.host, () => {
       ? 'incomplete — ' + config.smtp.host + ':' + config.smtp.port + ' but SMTP_USER / SMTP_PASS are empty in .env'
       : 'NOT configured — set SMTP_HOST, SMTP_USER, SMTP_PASS in .env';
   console.log('  SMTP        ' + smtpLine);
-  console.log('  Template    ' + (template.ok ? 'OK (' + template.length + ' chars)' : 'ERROR: ' + template.error));
+  console.log(
+    '  Template    ' +
+      (template.ok
+        ? path.basename(config.templateFile) + ' (' + template.length + ' chars, greeting "' + template.salutation + '")'
+        : 'ERROR: ' + template.error)
+  );
   if (campaign) {
     const tally = Store.tally(campaign);
     console.log('  Campaign    ' + campaign.sourceFile + ' — ' + tally.sent + ' sent, ' + tally.pending + ' pending, ' + tally.failed + ' failed');
